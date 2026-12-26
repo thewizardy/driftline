@@ -1,0 +1,6 @@
+{
+  "name": "Driftline",
+  "description": "A peaceful, atmospheric 3D endless driving game across rolling hills, winding roads, and lakeside bridges.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
