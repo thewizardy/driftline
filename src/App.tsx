@@ -4,6 +4,7 @@ import {
   CameraMode,
   CarModelId,
   ColorblindMode,
+  GameMode,
   HudSnapshot,
   PaintId,
   QualityPresetId,
@@ -25,6 +26,8 @@ const COLORBLIND_MATRICES: Record<Exclude<ColorblindMode, 'none'>, string> = {
 function makeInitialHud(prefs: SavedPrefs, warning: string | null): HudSnapshot {
   return {
     phase: 'title',
+    gameMode: prefs.gameMode,
+    headingDeg: 0,
     speedKmh: 0,
     distanceKm: 0,
     rpmRatio: 0.12,
@@ -34,8 +37,9 @@ function makeInitialHud(prefs: SavedPrefs, warning: string | null): HudSnapshot 
     isLastLight: prefs.timeOfDay === 'golden',
     autoCruise: false,
     pureZen: false,
-    onRoad: true,
+    onRoad: prefs.gameMode === 'road',
     onBridge: false,
+    inWater: false,
     drifting: false,
     stopped: true,
     timeOfDay: prefs.timeOfDay,
@@ -115,6 +119,14 @@ export default function App() {
     setSettingsOpen(open);
     engineRef.current?.setSettingsOpen(open);
   }, []);
+
+  const handleGameMode = useCallback(
+    (mode: GameMode) => {
+      engineRef.current?.setGameMode(mode);
+      persistPrefs({ gameMode: mode });
+    },
+    [persistPrefs],
+  );
 
   const handleTimeOfDay = useCallback(
     (t: TimeOfDay) => {
@@ -282,6 +294,7 @@ export default function App() {
         onSetSettingsOpen={handleSetSettingsOpen}
         onStart={() => engineRef.current?.startDrive()}
         onContinue={() => engineRef.current?.continueSavedDrive()}
+        onGameMode={handleGameMode}
         onTimeOfDay={handleTimeOfDay}
         onAutoCycleTime={handleAutoCycleTime}
         onWeather={handleWeather}

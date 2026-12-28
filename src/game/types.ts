@@ -9,7 +9,8 @@ export type BiomeId = 'farmland' | 'forest' | 'coast' | 'plateau' | 'valley';
 export type QualityPresetId = 'low' | 'medium' | 'high' | 'ultra';
 export type RadioStationId = 'off' | 'ambient' | 'lofi' | 'classical';
 export type ColorblindMode = 'none' | 'protanopia' | 'deuteranopia' | 'tritanopia';
-export type SurfaceType = 'dry' | 'wet' | 'gravel' | 'grass' | 'bridge';
+export type GameMode = 'road' | 'open';
+export type SurfaceType = 'dry' | 'wet' | 'gravel' | 'grass' | 'bridge' | 'water';
 
 export interface MoodConfig {
   id: TimeOfDay;
@@ -279,6 +280,8 @@ export const CAMERA_LABELS: Record<CameraMode, string> = {
 
 export interface HudSnapshot {
   phase: GamePhase;
+  gameMode: GameMode;
+  headingDeg: number;
   speedKmh: number;
   distanceKm: number;
   rpmRatio: number;
@@ -290,6 +293,7 @@ export interface HudSnapshot {
   pureZen: boolean;
   onRoad: boolean;
   onBridge: boolean;
+  inWater: boolean;
   drifting: boolean;
   stopped: boolean;
   timeOfDay: TimeOfDay;

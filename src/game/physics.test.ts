@@ -90,3 +90,51 @@ test('road reset smoothly brings off-road car back to road center', () => {
   assert.equal(surf.onRoad, true, 'Car should return to road after reset transition');
   assert.ok(Math.abs(surf.lateralOffset) < 2.2, `Expected near lane center, got ${surf.lateralOffset}`);
 });
+
+test('entering lake water near bridge wades safely and never launches skyward', () => {
+  const car = createInitialCarState(210);
+  // Move sideways off the bridge into the lake basin
+  car.x += 18;
+  car.y = driveSurfaceAt(car.x, car.z).height;
+  let maxYAboveSurf = 0;
+  let maxVy = 0;
+  let sawWater = false;
+
+  for (let i = 0; i < 60 * 6; i++) {
+    // Steer back toward bridge/road while accelerating to reproduce the old sky-launch trigger
+    stepCarPhysics(car, { ...NO_INPUT, throttle: true, left: true }, 1 / 60, false);
+    const surf = driveSurfaceAt(car.x, car.z, car.y);
+    if (car.inWater) sawWater = true;
+    maxYAboveSurf = Math.max(maxYAboveSurf, car.y - surf.height);
+    maxVy = Math.max(maxVy, car.vy);
+    assert.ok(Number.isFinite(car.y) && Number.isFinite(car.vy));
+  }
+
+  assert.equal(sawWater, true, 'Car should detect water wading surface inside lake basin');
+  assert.ok(maxVy <= 8.5, `Water/bridge transition spiked upward vy: ${maxVy}`);
+  assert.ok(maxYAboveSurf < 9.6, `Car launched abnormally high above surface: ${maxYAboveSurf}`);
+});
+
+test('open-world mode lets car roam freely past road boundaries with zero walls', () => {
+  const car = createInitialCarState(0, 'open', 0, 0);
+  assert.equal(car.onRoad, false);
+  assert.equal(car.inWater, false);
+
+  // Drive East (+X) past the old 72m road-mode corridor wall
+  car.heading = -Math.PI / 2;
+  for (let i = 0; i < 60 * 10; i++) {
+    stepCarPhysics(car, { ...NO_INPUT, throttle: true }, 1 / 60, false, { mode: 'open' });
+    assert.ok(Number.isFinite(car.x) && Number.isFinite(car.y) && Number.isFinite(car.z));
+    assert.ok(car.vy <= 8.5, `Unexpected upward vy in open world: ${car.vy}`);
+  }
+  assert.ok(car.x > 85, `Expected car to roam freely past 85m east, got x=${car.x}`);
+
+  // Turn South (+Z) past old z=18 start wall
+  car.heading = Math.PI;
+  car.z = 10;
+  for (let i = 0; i < 60 * 6; i++) {
+    stepCarPhysics(car, { ...NO_INPUT, throttle: true }, 1 / 60, false, { mode: 'open' });
+  }
+  assert.ok(car.z > 30, `Expected car to roam freely past z=30 south, got z=${car.z}`);
+});
+

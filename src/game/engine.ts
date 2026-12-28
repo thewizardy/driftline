@@ -5,6 +5,7 @@ import {
   CameraMode,
   CarModelId,
   ColorblindMode,
+  GameMode,
   GamePhase,
   HudSnapshot,
   MOOD_PRESETS,
@@ -49,7 +50,7 @@ import { AmbientAudioEngine } from './audio';
 import { PlanarRoadReflection } from './planarReflection';
 import { DriftlinePostProcessing } from './postProcessing';
 import { SavedPrefs, loadSavedSession, saveSession } from './storage';
-import { driveSurfaceAt, getBiomeBlendAt } from './worldMath';
+import { driveSurfaceAt, getBiomeBlendAt, openWorldSurfaceAt } from './worldMath';
 
 const FIXED_DT = 1 / 60;
 const WEATHER_CYCLE_ORDER: ReadonlyArray<WeatherMode> = ['clear', 'mist', 'rain'];
@@ -83,6 +84,7 @@ export class DriftlineEngine {
   private readonly disposables: Array<{ dispose: () => void }> = [];
 
   private phase: GamePhase = 'title';
+  private gameMode: GameMode;
   private timeOfDay: TimeOfDay;
   private autoCycleTime: boolean;
   private timeProgress = 0.65; // 0..1 continuous sun clock (0.65 = golden hour)
@@ -174,6 +176,7 @@ export class DriftlineEngine {
     this.container = container;
     this.callbacks = callbacks;
 
+    this.gameMode = prefs.gameMode;
     this.timeOfDay = prefs.timeOfDay;
     this.autoCycleTime = prefs.autoCycleTime;
     this.weather = prefs.weather;
@@ -293,8 +296,9 @@ export class DriftlineEngine {
       this.season,
     );
     this.world.setChunksAhead(qCfg.chunksAhead);
+    this.world.setMode(this.gameMode);
 
-    this.car = createInitialCarState(0);
+    this.car = createInitialCarState(0, this.gameMode);
     this.car.cruiseSpeed = this.cruiseTargetKmh / 3.6;
 
     const paint = PAINT_PRESETS[this.paintId];
@@ -550,11 +554,30 @@ export class DriftlineEngine {
     this.emitHud();
   }
 
+  setGameMode(mode: GameMode): void {
+    if (mode === this.gameMode) return;
+    this.gameMode = mode;
+    this.world.setMode(mode);
+    this.car = createInitialCarState(0, mode);
+    this.car.cruiseSpeed = this.cruiseTargetKmh / 3.6;
+    this.tireTracks.clear();
+    this.particles.clear();
+    this.tripodActiveS = -9999;
+    this.camInitialized = false;
+    this.syncCarTransform();
+    this.world.update(this.car.x, this.car.y, this.car.z, this.elapsed, 0.016);
+    this.updateCamera(1, true);
+    this.emitHud();
+  }
+
   continueSavedDrive(): void {
     const saved = loadSavedSession();
     this.audio.unlock();
     if (saved) {
-      this.car = createInitialCarState(saved.s);
+      const savedMode: GameMode = saved.gameMode ?? 'road';
+      this.gameMode = savedMode;
+      this.world.setMode(savedMode);
+      this.car = createInitialCarState(saved.s, savedMode, saved.x ?? 0, saved.z ?? 0);
       this.car.distance = saved.distanceKm * 1000;
       this.car.cruiseSpeed = this.cruiseTargetKmh / 3.6;
       this.timeOfDay = saved.timeOfDay;
@@ -754,7 +777,7 @@ export class DriftlineEngine {
   resetToRoad(): void {
     this.audio.unlock();
     if (this.phase === 'exited') this.phase = 'playing';
-    triggerRoadReset(this.car);
+    triggerRoadReset(this.car, this.gameMode);
     this.emitHud();
   }
 
@@ -898,6 +921,7 @@ export class DriftlineEngine {
           isWet,
           pureZen: this.pureZen,
           tuning,
+          mode: this.gameMode,
         });
         const nearby = this.world.getObstaclesNear(this.car.x, this.car.z, 10);
         if (nearby.length > 0) {
@@ -929,7 +953,10 @@ export class DriftlineEngine {
     this.updateCamera(dt, false);
 
     // Subtle vista arrival chord swell
-    const vistaNow = driveSurfaceAt(this.car.x, this.car.z).road.isVista;
+    const vistaNow =
+      this.gameMode === 'open'
+        ? openWorldSurfaceAt(this.car.x, this.car.z).isVista
+        : driveSurfaceAt(this.car.x, this.car.z, this.car.y).road.isVista;
     if (vistaNow && !this.wasVista && this.phase === 'playing') {
       this.audio.playVistaSwell();
     }
@@ -946,6 +973,9 @@ export class DriftlineEngine {
         timeOfDay: this.timeOfDay,
         weather: this.weather,
         season: this.season,
+        gameMode: this.gameMode,
+        x: this.car.x,
+        z: this.car.z,
       });
       this.hasSavedSession = true;
       this.savedDistanceKm = this.car.distance / 1000;
@@ -968,9 +998,11 @@ export class DriftlineEngine {
     const activeWeather = WEATHER_PRESETS[this.weather];
     const useComposer = !this.isSoftwareGl && qCfg.enablePostProcessing && this.postProcessing !== null;
 
-    // Only render expensive planar mirror when road is actually damp/wet or near a lake
-    const lake = driveSurfaceAt(this.car.x, this.car.z).road.lakeFactor;
-    const needPlanar = qCfg.enablePlanarReflection && (activeWeather.wetness > 0.12 || lake > 0.25);
+    // Only render expensive planar mirror in road mode when road is damp/wet or near a lake
+    const lake =
+      this.gameMode === 'open' ? 0 : driveSurfaceAt(this.car.x, this.car.z, this.car.y).road.lakeFactor;
+    const needPlanar =
+      this.gameMode === 'road' && qCfg.enablePlanarReflection && (activeWeather.wetness > 0.12 || lake > 0.25);
 
     if (this.planarReflection) {
       const rendered = this.planarReflection.update(
@@ -1098,7 +1130,9 @@ export class DriftlineEngine {
       this._rearWheelPos.set(sx, 0, 1.25).applyQuaternion(this._carQuat);
       const wx = this.car.x + this._rearWheelPos.x;
       const wz = this.car.z + this._rearWheelPos.z;
-      const surf = driveSurfaceAt(wx, wz);
+      const surf =
+        this.gameMode === 'open' ? openWorldSurfaceAt(wx, wz) : driveSurfaceAt(wx, wz, this.car.y);
+      if (surf.inWater) continue;
       this.tireTracks.stamp(
         wx,
         surf.height,
@@ -1139,25 +1173,33 @@ export class DriftlineEngine {
       );
     }
 
-    // Drift tire smoke, rain mist spray, or gravel kick-up
+    // Drift tire smoke, water splash spray, rain mist spray, or gravel kick-up
+    const inWater = this.car.surface === 'water';
     const emitWheels =
+      (inWater && absSpd > 2.2) ||
       (this.car.drifting && absSpd > 5) ||
       (this.weather === 'rain' && absSpd > 8) ||
       ((this.car.surface === 'gravel' || this.car.surface === 'grass') && absSpd > 6);
     if (!emitWheels) return;
 
-    const colorHex = this.car.drifting ? 0xe8e8e6 : this.weather === 'rain' ? 0xd2e2ed : 0xa69478;
+    const colorHex = inWater
+      ? 0xdceef7
+      : this.car.drifting
+        ? 0xe8e8e6
+        : this.weather === 'rain'
+          ? 0xd2e2ed
+          : 0xa69478;
     for (const sx of [-0.84, 0.84]) {
-      this._rearWheelPos.set(sx, 0.16, 1.32).applyQuaternion(this._carQuat);
+      this._rearWheelPos.set(sx, inWater ? 0.28 : 0.16, 1.32).applyQuaternion(this._carQuat);
       this.particles.emit(
         this.car.x + this._rearWheelPos.x,
         this.car.y + this._rearWheelPos.y,
         this.car.z + this._rearWheelPos.z,
-        (Math.random() - 0.5) * 1.4,
-        0.4 + Math.random() * 0.8,
-        (Math.random() - 0.5) * 1.4,
-        0.24,
-        0.95,
+        (Math.random() - 0.5) * (inWater ? 2.4 : 1.4),
+        (inWater ? 1.4 : 0.4) + Math.random() * (inWater ? 1.6 : 0.8),
+        (Math.random() - 0.5) * (inWater ? 2.4 : 1.4),
+        inWater ? 0.34 : 0.24,
+        inWater ? 1.2 : 0.95,
         0.55,
         colorHex,
       );
@@ -1208,11 +1250,22 @@ export class DriftlineEngine {
       this._desiredCamLook.set(0, 0.8, -14).applyQuaternion(this._carQuat).add(this.carRig.root.position);
       this.camera.fov = 50;
     } else if (this.cameraMode === 'tripod') {
-      const sNow = Math.max(0, -this.car.z);
-      if (Math.abs(sNow - this.tripodActiveS) > 58) {
-        this.tripodActiveS = sNow;
-        const ahead = driveSurfaceAt(this.car.x, this.car.z - 28).road;
-        this.tripodAnchor.set(ahead.x + ahead.rx * 11.5, ahead.y + 3.2, ahead.z + ahead.rz * 11.5);
+      const distMarker = this.gameMode === 'open' ? this.car.distance : Math.max(0, -this.car.z);
+      if (Math.abs(distMarker - this.tripodActiveS) > 58) {
+        this.tripodActiveS = distMarker;
+        if (this.gameMode === 'open') {
+          const fx = -Math.sin(this.car.heading);
+          const fz = -Math.cos(this.car.heading);
+          const rx = Math.cos(this.car.heading);
+          const rz = -Math.sin(this.car.heading);
+          const ax = this.car.x + fx * 26 + rx * 12;
+          const az = this.car.z + fz * 26 + rz * 12;
+          const ay = openWorldSurfaceAt(ax, az).height;
+          this.tripodAnchor.set(ax, ay + 3.6, az);
+        } else {
+          const ahead = driveSurfaceAt(this.car.x, this.car.z - 28).road;
+          this.tripodAnchor.set(ahead.x + ahead.rx * 11.5, ahead.y + 3.2, ahead.z + ahead.rz * 11.5);
+        }
       }
       this._desiredCamPos.copy(this.tripodAnchor);
       this._desiredCamLook.set(this.car.x, this.car.y + 0.95, this.car.z);
@@ -1234,7 +1287,10 @@ export class DriftlineEngine {
 
     // Prevent camera from dipping below terrain on non-interior cams
     if (this.cameraMode !== 'hood' && this.cameraMode !== 'cabin') {
-      const groundAtCam = driveSurfaceAt(this._desiredCamPos.x, this._desiredCamPos.z).height;
+      const groundAtCam =
+        this.gameMode === 'open'
+          ? openWorldSurfaceAt(this._desiredCamPos.x, this._desiredCamPos.z).height
+          : driveSurfaceAt(this._desiredCamPos.x, this._desiredCamPos.z).height;
       if (this._desiredCamPos.y < groundAtCam + 0.95) {
         this._desiredCamPos.y = groundAtCam + 0.95;
       }
@@ -1258,21 +1314,27 @@ export class DriftlineEngine {
   }
 
   private emitHud(): void {
-    const road = driveSurfaceAt(this.car.x, this.car.z).road;
+    const isOpen = this.gameMode === 'open';
+    const openSurf = isOpen ? openWorldSurfaceAt(this.car.x, this.car.z) : null;
+    const roadSurf = isOpen ? null : driveSurfaceAt(this.car.x, this.car.z, this.car.y);
     const isLastLight = this.timeOfDay === 'golden' || (this.autoCycleTime && this.timeProgress > 0.72 && this.timeProgress < 0.85);
+    const headingDeg = (((-this.car.heading * 180) / Math.PI) % 360 + 360) % 360;
     this.callbacks.onHudUpdate({
       phase: this.phase,
+      gameMode: this.gameMode,
+      headingDeg,
       speedKmh: Math.round(Math.abs(this.car.speed) * 3.6),
       distanceKm: this.car.distance / 1000,
       rpmRatio: this.car.rpmRatio,
       surface: this.car.surface,
-      biome: getBiomeBlendAt(Math.max(0, -this.car.z)).primary,
-      isVista: road.isVista,
+      biome: isOpen && openSurf ? openSurf.biome : getBiomeBlendAt(Math.max(0, -this.car.z)).primary,
+      isVista: isOpen && openSurf ? openSurf.isVista : Boolean(roadSurf?.road.isVista),
       isLastLight,
       autoCruise: this.autoCruise,
       pureZen: this.pureZen,
       onRoad: this.car.onRoad,
       onBridge: this.car.onBridge,
+      inWater: this.car.inWater,
       drifting: this.car.drifting,
       stopped: Math.abs(this.car.speed) < 3.5,
       timeOfDay: this.timeOfDay,

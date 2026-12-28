@@ -6,6 +6,7 @@ import {
   CameraMode,
   CarModelId,
   ColorblindMode,
+  GameMode,
   HudSnapshot,
   MOOD_PRESETS,
   PaintId,
@@ -45,6 +46,7 @@ export interface SettingsPanelProps {
   hud: HudSnapshot;
   open: boolean;
   onClose: () => void;
+  onGameMode: (mode: GameMode) => void;
   onTimeOfDay: (t: TimeOfDay) => void;
   onAutoCycleTime: (enabled: boolean) => void;
   onWeather: (w: WeatherMode) => void;
@@ -71,6 +73,7 @@ export function SettingsPanel({
   hud,
   open,
   onClose,
+  onGameMode,
   onTimeOfDay,
   onAutoCycleTime,
   onWeather,
@@ -194,6 +197,20 @@ export function SettingsPanel({
       <div className="flex-1 space-y-4 overflow-y-auto px-4 py-3.5 text-xs">
         {tab === 'atmosphere' && (
           <>
+            <div>
+              <p className="mb-2 text-[10px] font-semibold uppercase tracking-[0.2em] text-white/55">
+                World mode
+              </p>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button type="button" onClick={() => onGameMode('road')} className={chip(hud.gameMode === 'road')}>
+                  Endless Road
+                </button>
+                <button type="button" onClick={() => onGameMode('open')} className={chip(hud.gameMode === 'open')}>
+                  Open World
+                </button>
+              </div>
+            </div>
+
             <div>
               <p className="mb-2 text-[10px] font-semibold uppercase tracking-[0.2em] text-white/55">
                 Time of day

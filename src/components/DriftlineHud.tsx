@@ -3,6 +3,7 @@ import {
   CameraMode,
   CarModelId,
   ColorblindMode,
+  GameMode,
   HudSnapshot,
   PaintId,
   QualityPresetId,
@@ -24,6 +25,7 @@ interface DriftlineHudProps {
   onSetSettingsOpen: (open: boolean) => void;
   onStart: () => void;
   onContinue: () => void;
+  onGameMode: (mode: GameMode) => void;
   onTimeOfDay: (t: TimeOfDay) => void;
   onAutoCycleTime: (enabled: boolean) => void;
   onWeather: (w: WeatherMode) => void;
@@ -122,7 +124,7 @@ export function DriftlineHud(props: DriftlineHudProps) {
       )}
 
       {hud.phase === 'title' ? (
-        <TitleScreen hud={hud} onStart={props.onStart} onContinue={props.onContinue} />
+        <TitleScreen hud={hud} onStart={props.onStart} onContinue={props.onContinue} onGameMode={props.onGameMode} />
       ) : (
         <>
           <PlayingHud
@@ -150,6 +152,7 @@ export function DriftlineHud(props: DriftlineHudProps) {
         hud={hud}
         open={settingsOpen && hud.phase !== 'title'}
         onClose={() => onSetSettingsOpen(false)}
+        onGameMode={props.onGameMode}
         onTimeOfDay={props.onTimeOfDay}
         onAutoCycleTime={props.onAutoCycleTime}
         onWeather={props.onWeather}

@@ -14,6 +14,12 @@ import {
 import { CAMERA_LABELS, HudSnapshot } from '../game/types';
 import { BIOME_PRESETS } from '../game/presets';
 
+const COMPASS_LABELS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'] as const;
+function getCardinal(deg: number): string {
+  const idx = Math.round(((deg % 360) + 360) % 360 / 45) % 8;
+  return COMPASS_LABELS[idx];
+}
+
 interface PlayingHudProps {
   hud: HudSnapshot;
   settingsOpen: boolean;
@@ -134,6 +140,11 @@ export function PlayingHud({
             <span className={`rounded-full border px-3 py-1 text-[11px] font-medium ${surfaceBg}`}>
               {BIOME_PRESETS[hud.biome].label}
             </span>
+            {hud.gameMode === 'open' && (
+              <span className={`rounded-full border px-2.5 py-1 font-mono text-[10px] font-medium tabular-nums ${surfaceBg}`}>
+                {getCardinal(hud.headingDeg)} {Math.round(hud.headingDeg) % 360}°
+              </span>
+            )}
             {hud.pureZen && (
               <span className="inline-flex items-center gap-1 rounded-full border border-[#e8a45c]/40 bg-[#e8a45c]/20 px-2.5 py-1 text-[10px] uppercase tracking-wider text-[#f8e1c4]">
                 <Sparkles className="h-3 w-3" />
@@ -257,14 +268,14 @@ export function PlayingHud({
               Step out
             </button>
           )}
-          {!hud.onRoad && (
+          {((hud.gameMode === 'road' && !hud.onRoad) || (hud.gameMode === 'open' && hud.inWater)) && (
             <button
               type="button"
               onClick={onReset}
               className="inline-flex items-center gap-1 rounded-full border border-[#e8a45c]/60 bg-[#e8a45c]/25 px-3 py-1.5 text-[11px] font-medium text-[#fff2de] transition hover:bg-[#e8a45c]/35 cursor-pointer"
             >
               <RotateCcw className="h-3 w-3" />
-              Road (R)
+              {hud.gameMode === 'open' ? 'Dry Ground (R)' : 'Road (R)'}
             </button>
           )}
         </div>

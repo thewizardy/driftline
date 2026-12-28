@@ -316,6 +316,10 @@ export class AmbientAudioEngine {
           baseFreq = 260;
           gainScale = 0.17;
           break;
+        case 'water':
+          baseFreq = 560;
+          gainScale = 0.24;
+          break;
         default:
           break;
       }

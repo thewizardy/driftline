@@ -3,18 +3,26 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import { fbm2D, hash1, hash2, smoothstep } from './noise';
 import {
   CHUNK_LENGTH,
+  FIRST_LAKE_CENTER,
+  LAKE_HALF_LEN,
+  LAKE_PERIOD,
+  OPEN_CHUNK_SIZE,
+  OPEN_WORLD_WATER_LEVEL,
   ObstaclePoint,
   ROAD_HALF_WIDTH,
   TERRAIN_HALF_SPAN,
   driveSurfaceAt,
   getBiomeBlendAt,
   getLakeZoneAt,
+  isSafeForOpenScenery,
   isSafeForScenery,
+  openWorldBiomeBlendAt,
+  openWorldHeightAt,
   roadCenterX,
   sampleRoadAt,
   terrainHeightAt,
 } from './worldMath';
-import { MoodConfig, SeasonId, WeatherConfig } from './types';
+import { GameMode, MoodConfig, SeasonId, WeatherConfig } from './types';
 import { BIOME_PRESETS, SEASON_PRESETS } from './presets';
 import { GLSL_NOISE_LIB, applyNoiseAndHeightFog } from './noiseShader';
 import { SharedFogUniforms } from './atmosphere';
@@ -45,6 +53,20 @@ const TOTAL_RAILS = POOL_SIZE * MAX_RAILS_PER_CHUNK;
 const TOTAL_WALLS = POOL_SIZE * MAX_WALLS_PER_CHUNK;
 
 const BIRD_COUNT = 10;
+const LAKE_WATER_POOL = 4;
+
+const OPEN_GRID_RADIUS = 3;
+const OPEN_GRID_DIM = OPEN_GRID_RADIUS * 2 + 1; // 7x7 = 49 chunks (532m x 532m)
+const OPEN_POOL_SIZE = OPEN_GRID_DIM * OPEN_GRID_DIM;
+const OPEN_SEG = 10;
+const OPEN_PINES_PER_CHUNK = 14;
+const OPEN_CYPRESS_PER_CHUNK = 8;
+const OPEN_FLOWERS_PER_CHUNK = 10;
+const OPEN_ROCKS_PER_CHUNK = 6;
+const OPEN_TOTAL_PINES = OPEN_POOL_SIZE * OPEN_PINES_PER_CHUNK;
+const OPEN_TOTAL_CYPRESS = OPEN_POOL_SIZE * OPEN_CYPRESS_PER_CHUNK;
+const OPEN_TOTAL_FLOWERS = OPEN_POOL_SIZE * OPEN_FLOWERS_PER_CHUNK;
+const OPEN_TOTAL_ROCKS = OPEN_POOL_SIZE * OPEN_ROCKS_PER_CHUNK;
 
 interface ChunkSlot {
   chunkIndex: number;
@@ -57,7 +79,6 @@ interface ChunkSlot {
   bridgeParapetGroup: THREE.Group;
   propGroup: THREE.Group;
   turbineBlades: THREE.Object3D[];
-  waterMesh: THREE.Mesh;
   pineRange: [number, number];
   cypressRange: [number, number];
   flowerRange: [number, number];
@@ -65,6 +86,21 @@ interface ChunkSlot {
   postRange: [number, number];
   railRange: [number, number];
   wallRange: [number, number];
+  obstacles: ObstaclePoint[];
+}
+
+interface OpenChunkSlot {
+  cx: number;
+  cz: number;
+  key: string;
+  terrainGeo: THREE.BufferGeometry;
+  terrainMesh: THREE.Mesh;
+  propGroup: THREE.Group;
+  turbineBlades: THREE.Object3D[];
+  pineRange: [number, number];
+  cypressRange: [number, number];
+  flowerRange: [number, number];
+  rockRange: [number, number];
   obstacles: ObstaclePoint[];
 }
 
@@ -250,7 +286,14 @@ function buildMountainRing(
  * - Soaring bird flock & peaceful non-colliding oncoming ghost car
  */
 export class WorldChunkManager {
+  private readonly roadWorldGroup = new THREE.Group();
+  private readonly openWorldGroup = new THREE.Group();
+
   private readonly slots: ChunkSlot[] = [];
+  private readonly lakeWaterMeshes: THREE.Mesh[] = [];
+  private readonly openSlots: OpenChunkSlot[] = [];
+  private readonly openWaterMesh: THREE.Mesh;
+
   private readonly terrainMat: THREE.MeshStandardMaterial;
   private readonly roadMat: THREE.MeshStandardMaterial;
   private readonly bridgeDeckMat: THREE.MeshStandardMaterial;
@@ -269,6 +312,11 @@ export class WorldChunkManager {
   private readonly railMesh: THREE.InstancedMesh;
   private readonly wallMesh: THREE.InstancedMesh;
 
+  private readonly openPineMesh: THREE.InstancedMesh;
+  private readonly openCypressMesh: THREE.InstancedMesh;
+  private readonly openFlowerMesh: THREE.InstancedMesh;
+  private readonly openRockMesh: THREE.InstancedMesh;
+
   private readonly mountainNear: THREE.Mesh;
   private readonly mountainFar: THREE.Mesh;
 
@@ -277,10 +325,12 @@ export class WorldChunkManager {
   private readonly ghostHeadlightMat: THREE.MeshBasicMaterial;
   private ghostS = 210;
 
+  private mode: GameMode = 'road';
   private currentMood: MoodConfig;
   private currentSeason: SeasonId = 'summer';
   private chunksAhead = 14;
   private lastCenterChunk = -99999;
+  private lastOpenCenterKey = '';
   private targetWetness = 0.08;
   private targetPuddleAmount = 0.14;
   private windStrength = 0.5;
@@ -324,6 +374,9 @@ export class WorldChunkManager {
   ) {
     this.currentMood = initialMood;
     this.currentSeason = initialSeason;
+    this.openWorldGroup.visible = false;
+    scene.add(this.roadWorldGroup);
+    scene.add(this.openWorldGroup);
 
     this.roadShaderUniforms = {
       uReflTex: { value: null },
@@ -560,13 +613,17 @@ export class WorldChunkManager {
 
     this.waterMat = new THREE.MeshStandardMaterial({
       color: initialMood.waterColor,
-      roughness: 0.12,
-      metalness: 0.42,
+      roughness: 0.14,
+      metalness: 0.36,
       transparent: true,
-      opacity: 0.86,
+      opacity: 0.9,
+      depthWrite: true,
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1,
     });
     applyNoiseAndHeightFog(this.waterMat, sharedFogUniforms, {
-      macroScale: 0.025,
+      macroScale: 0.028,
       fineScale: 0.35,
       colorBreakup: 0.08,
       key: 'water',
@@ -610,7 +667,7 @@ export class WorldChunkManager {
     this.pineMesh.castShadow = true;
     this.pineMesh.receiveShadow = true;
     this.pineMesh.frustumCulled = false;
-    scene.add(this.pineMesh);
+    this.roadWorldGroup.add(this.pineMesh);
     this.disposables.push(pineGeo, pineMat);
 
     const cypressGeo = buildCypressGeometry();
@@ -626,7 +683,7 @@ export class WorldChunkManager {
     this.cypressMesh.castShadow = true;
     this.cypressMesh.receiveShadow = true;
     this.cypressMesh.frustumCulled = false;
-    scene.add(this.cypressMesh);
+    this.roadWorldGroup.add(this.cypressMesh);
     this.disposables.push(cypressGeo, cypressMat);
 
     const flowerGeo = buildFlowerClusterGeometry();
@@ -640,7 +697,7 @@ export class WorldChunkManager {
     addWindSway(flowerMat, 0.14, 'flower');
     this.flowerMesh = new THREE.InstancedMesh(flowerGeo, flowerMat, TOTAL_FLOWERS);
     this.flowerMesh.frustumCulled = false;
-    scene.add(this.flowerMesh);
+    this.roadWorldGroup.add(this.flowerMesh);
     this.disposables.push(flowerGeo, flowerMat);
 
     const rockGeo = buildRockGeometry();
@@ -664,7 +721,7 @@ export class WorldChunkManager {
     this.rockMesh.castShadow = true;
     this.rockMesh.receiveShadow = true;
     this.rockMesh.frustumCulled = false;
-    scene.add(this.rockMesh);
+    this.roadWorldGroup.add(this.rockMesh);
     this.disposables.push(rockGeo, rockMat);
 
     const postGeo = new THREE.BoxGeometry(0.16, 0.95, 0.16);
@@ -672,7 +729,7 @@ export class WorldChunkManager {
     this.postMesh = new THREE.InstancedMesh(postGeo, this.woodMat, TOTAL_POSTS);
     this.postMesh.castShadow = true;
     this.postMesh.frustumCulled = false;
-    scene.add(this.postMesh);
+    this.roadWorldGroup.add(this.postMesh);
     this.disposables.push(postGeo);
 
     const railGeo = new THREE.BoxGeometry(0.11, 0.16, 1.0);
@@ -680,7 +737,7 @@ export class WorldChunkManager {
     this.railMesh = new THREE.InstancedMesh(railGeo, this.woodMat, TOTAL_RAILS);
     this.railMesh.castShadow = true;
     this.railMesh.frustumCulled = false;
-    scene.add(this.railMesh);
+    this.roadWorldGroup.add(this.railMesh);
     this.disposables.push(railGeo);
 
     // Low rustic roadside stone walls
@@ -690,7 +747,7 @@ export class WorldChunkManager {
     this.wallMesh.castShadow = true;
     this.wallMesh.receiveShadow = true;
     this.wallMesh.frustumCulled = false;
-    scene.add(this.wallMesh);
+    this.roadWorldGroup.add(this.wallMesh);
     this.disposables.push(wallGeo);
 
     this.initHiddenInstances(this.pineMesh, TOTAL_PINES);
@@ -701,22 +758,67 @@ export class WorldChunkManager {
     this.initHiddenInstances(this.railMesh, TOTAL_RAILS);
     this.initHiddenInstances(this.wallMesh, TOTAL_WALLS);
 
-    const waterGeo = new THREE.PlaneGeometry(340, CHUNK_LENGTH * 2.2);
-    waterGeo.rotateX(-Math.PI / 2);
-    this.disposables.push(waterGeo);
+    // Open-world instanced foliage reusing the same geometries & materials
+    this.openPineMesh = new THREE.InstancedMesh(pineGeo, pineMat, OPEN_TOTAL_PINES);
+    this.openPineMesh.castShadow = true;
+    this.openPineMesh.receiveShadow = true;
+    this.openPineMesh.frustumCulled = false;
+    this.openWorldGroup.add(this.openPineMesh);
+
+    this.openCypressMesh = new THREE.InstancedMesh(cypressGeo, cypressMat, OPEN_TOTAL_CYPRESS);
+    this.openCypressMesh.castShadow = true;
+    this.openCypressMesh.receiveShadow = true;
+    this.openCypressMesh.frustumCulled = false;
+    this.openWorldGroup.add(this.openCypressMesh);
+
+    this.openFlowerMesh = new THREE.InstancedMesh(flowerGeo, flowerMat, OPEN_TOTAL_FLOWERS);
+    this.openFlowerMesh.frustumCulled = false;
+    this.openWorldGroup.add(this.openFlowerMesh);
+
+    this.openRockMesh = new THREE.InstancedMesh(rockGeo, rockMat, OPEN_TOTAL_ROCKS);
+    this.openRockMesh.castShadow = true;
+    this.openRockMesh.receiveShadow = true;
+    this.openRockMesh.frustumCulled = false;
+    this.openWorldGroup.add(this.openRockMesh);
+
+    this.initHiddenInstances(this.openPineMesh, OPEN_TOTAL_PINES);
+    this.initHiddenInstances(this.openCypressMesh, OPEN_TOTAL_CYPRESS);
+    this.initHiddenInstances(this.openFlowerMesh, OPEN_TOTAL_FLOWERS);
+    this.initHiddenInstances(this.openRockMesh, OPEN_TOTAL_ROCKS);
+
+    // Single non-overlapping water plane per unique lake basin (zero z-fighting!)
+    const lakeWaterGeo = new THREE.PlaneGeometry(340, LAKE_HALF_LEN * 2.9);
+    lakeWaterGeo.rotateX(-Math.PI / 2);
+    this.disposables.push(lakeWaterGeo);
+    for (let i = 0; i < LAKE_WATER_POOL; i++) {
+      const wm = new THREE.Mesh(lakeWaterGeo, this.waterMat);
+      wm.visible = false;
+      wm.receiveShadow = true;
+      this.roadWorldGroup.add(wm);
+      this.lakeWaterMeshes.push(wm);
+    }
+
+    // Single vast water plane for open-world mode (zero overlapping sheets!)
+    const openWaterGeo = new THREE.PlaneGeometry(1400, 1400);
+    openWaterGeo.rotateX(-Math.PI / 2);
+    this.disposables.push(openWaterGeo);
+    this.openWaterMesh = new THREE.Mesh(openWaterGeo, this.waterMat);
+    this.openWaterMesh.position.y = OPEN_WORLD_WATER_LEVEL;
+    this.openWaterMesh.receiveShadow = true;
+    this.openWorldGroup.add(this.openWaterMesh);
 
     for (let i = 0; i < POOL_SIZE; i++) {
       const terrainGeo = this.createTerrainGeometry();
       const terrainMesh = new THREE.Mesh(terrainGeo, this.terrainMat);
       terrainMesh.receiveShadow = true;
       terrainMesh.frustumCulled = false;
-      scene.add(terrainMesh);
+      this.roadWorldGroup.add(terrainMesh);
 
       const roadGeo = this.createRoadRibbonGeometry();
       const roadMesh = new THREE.Mesh(roadGeo, this.roadMat);
       roadMesh.receiveShadow = true;
       roadMesh.frustumCulled = false;
-      scene.add(roadMesh);
+      this.roadWorldGroup.add(roadMesh);
       this.roadMeshes.push(roadMesh);
 
       const bridgeDeckGeo = this.createRoadRibbonGeometry();
@@ -724,19 +826,15 @@ export class WorldChunkManager {
       bridgeDeckMesh.receiveShadow = true;
       bridgeDeckMesh.visible = false;
       bridgeDeckMesh.frustumCulled = false;
-      scene.add(bridgeDeckMesh);
+      this.roadWorldGroup.add(bridgeDeckMesh);
       this.roadMeshes.push(bridgeDeckMesh);
 
       const bridgeParapetGroup = new THREE.Group();
       bridgeParapetGroup.visible = false;
-      scene.add(bridgeParapetGroup);
+      this.roadWorldGroup.add(bridgeParapetGroup);
 
       const propGroup = new THREE.Group();
-      scene.add(propGroup);
-
-      const waterMesh = new THREE.Mesh(waterGeo, this.waterMat);
-      waterMesh.visible = false;
-      scene.add(waterMesh);
+      this.roadWorldGroup.add(propGroup);
 
       this.disposables.push(terrainGeo, roadGeo, bridgeDeckGeo);
 
@@ -751,7 +849,6 @@ export class WorldChunkManager {
         bridgeParapetGroup,
         propGroup,
         turbineBlades: [],
-        waterMesh,
         pineRange: [i * MAX_PINES_PER_CHUNK, (i + 1) * MAX_PINES_PER_CHUNK],
         cypressRange: [i * MAX_CYPRESS_PER_CHUNK, (i + 1) * MAX_CYPRESS_PER_CHUNK],
         flowerRange: [i * MAX_FLOWERS_PER_CHUNK, (i + 1) * MAX_FLOWERS_PER_CHUNK],
@@ -759,6 +856,34 @@ export class WorldChunkManager {
         postRange: [i * MAX_POSTS_PER_CHUNK, (i + 1) * MAX_POSTS_PER_CHUNK],
         railRange: [i * MAX_RAILS_PER_CHUNK, (i + 1) * MAX_RAILS_PER_CHUNK],
         wallRange: [i * MAX_WALLS_PER_CHUNK, (i + 1) * MAX_WALLS_PER_CHUNK],
+        obstacles: [],
+      });
+    }
+
+    // Open-world pooled terrain tile grid
+    for (let i = 0; i < OPEN_POOL_SIZE; i++) {
+      const terrainGeo = this.createOpenTerrainGeometry();
+      const terrainMesh = new THREE.Mesh(terrainGeo, this.terrainMat);
+      terrainMesh.receiveShadow = true;
+      terrainMesh.frustumCulled = false;
+      this.openWorldGroup.add(terrainMesh);
+
+      const propGroup = new THREE.Group();
+      this.openWorldGroup.add(propGroup);
+      this.disposables.push(terrainGeo);
+
+      this.openSlots.push({
+        cx: -99999,
+        cz: -99999,
+        key: '',
+        terrainGeo,
+        terrainMesh,
+        propGroup,
+        turbineBlades: [],
+        pineRange: [i * OPEN_PINES_PER_CHUNK, (i + 1) * OPEN_PINES_PER_CHUNK],
+        cypressRange: [i * OPEN_CYPRESS_PER_CHUNK, (i + 1) * OPEN_CYPRESS_PER_CHUNK],
+        flowerRange: [i * OPEN_FLOWERS_PER_CHUNK, (i + 1) * OPEN_FLOWERS_PER_CHUNK],
+        rockRange: [i * OPEN_ROCKS_PER_CHUNK, (i + 1) * OPEN_ROCKS_PER_CHUNK],
         obstacles: [],
       });
     }
@@ -844,7 +969,7 @@ export class WorldChunkManager {
       tail.position.set(side, 0.64, -1.96);
       this.ghostCar.add(tail);
     }
-    scene.add(this.ghostCar);
+    this.roadWorldGroup.add(this.ghostCar);
     this.disposables.push(
       gBodyGeo,
       gBodyMat,
@@ -941,13 +1066,54 @@ export class WorldChunkManager {
     return geo;
   }
 
+  private createOpenTerrainGeometry(): THREE.BufferGeometry {
+    const verts = (OPEN_SEG + 1) * (OPEN_SEG + 1);
+    const positions = new Float32Array(verts * 3);
+    const colors = new Float32Array(verts * 3);
+    const uvs = new Float32Array(verts * 2);
+    const indices: number[] = [];
+    for (let iz = 0; iz <= OPEN_SEG; iz++) {
+      for (let ix = 0; ix <= OPEN_SEG; ix++) {
+        const idx = iz * (OPEN_SEG + 1) + ix;
+        uvs[idx * 2] = ix / OPEN_SEG;
+        uvs[idx * 2 + 1] = iz / OPEN_SEG;
+      }
+    }
+    for (let iz = 0; iz < OPEN_SEG; iz++) {
+      for (let ix = 0; ix < OPEN_SEG; ix++) {
+        const a = iz * (OPEN_SEG + 1) + ix;
+        const b = a + 1;
+        const c = a + (OPEN_SEG + 1);
+        const d = c + 1;
+        indices.push(a, c, b);
+        indices.push(b, c, d);
+      }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    geo.setIndex(indices);
+    return geo;
+  }
+
+  setMode(mode: GameMode): void {
+    if (mode === this.mode) return;
+    this.mode = mode;
+    const isOpen = mode === 'open';
+    this.roadWorldGroup.visible = !isOpen;
+    this.openWorldGroup.visible = isOpen;
+    this.lastCenterChunk = -99999;
+    this.lastOpenCenterKey = '';
+  }
+
   setChunksAhead(count: number): void {
     this.chunksAhead = Math.max(7, Math.min(MAX_CHUNKS_AHEAD, count));
     this.lastCenterChunk = -99999;
   }
 
   getRoadMeshesForHide(): THREE.Object3D[] {
-    return this.roadMeshes;
+    return this.mode === 'open' ? [] : this.roadMeshes;
   }
 
   setPlanarReflection(texture: THREE.Texture | null, matrix: THREE.Matrix4 | null, active: boolean): void {
@@ -960,6 +1126,22 @@ export class WorldChunkManager {
   getObstaclesNear(x: number, z: number, radius = 12): ObstaclePoint[] {
     const out: ObstaclePoint[] = [];
     const rSq = radius * radius;
+    if (this.mode === 'open') {
+      const ocx = Math.floor(x / OPEN_CHUNK_SIZE);
+      const ocz = Math.floor(z / OPEN_CHUNK_SIZE);
+      for (const slot of this.openSlots) {
+        if (Math.abs(slot.cx - ocx) > 1 || Math.abs(slot.cz - ocz) > 1) continue;
+        for (const o of slot.obstacles) {
+          const dx = o.x - x;
+          const dz = o.z - z;
+          if (dx * dx + dz * dz <= rSq) {
+            out.push(o);
+          }
+        }
+      }
+      return out;
+    }
+
     const chunkIdx = Math.floor(Math.max(0, -z) / CHUNK_LENGTH);
     for (const slot of this.slots) {
       if (Math.abs(slot.chunkIndex - chunkIdx) > 1) continue;
@@ -996,11 +1178,18 @@ export class WorldChunkManager {
     if (seasonChanged) {
       // Force repopulate so foliage & flower tints match new season immediately
       this.lastCenterChunk = -99999;
+      this.lastOpenCenterKey = '';
       for (const slot of this.slots) slot.chunkIndex = -99999;
+      for (const slot of this.openSlots) slot.key = '';
     } else {
       for (const slot of this.slots) {
         if (slot.chunkIndex !== -99999) {
           this.recolorTerrainChunk(slot);
+        }
+      }
+      for (const slot of this.openSlots) {
+        if (slot.key !== '') {
+          this.recolorOpenTerrainChunk(slot);
         }
       }
     }
@@ -1156,12 +1345,7 @@ export class WorldChunkManager {
     slot.bridgeDeckGeo.computeVertexNormals();
     slot.bridgeDeckMesh.visible = hasBridgeOverlap;
 
-    if (midLake.lakeFactor > 0.08) {
-      slot.waterMesh.visible = true;
-      slot.waterMesh.position.set(roadCenterX((sStart + sEnd) * 0.5), midLake.waterLevel, -(sStart + sEnd) * 0.5);
-    } else {
-      slot.waterMesh.visible = false;
-    }
+    // Water sheets are now managed once per unique lake basin inside update() to prevent z-fighting.
 
     this.rebuildBridgeProps(slot, sStart, hasBridgeOverlap);
     this.rebuildStorybookProps(slot, chunkIdx, sStart, hasBridgeOverlap);
@@ -1426,13 +1610,258 @@ export class WorldChunkManager {
     this.wallMesh.instanceMatrix.needsUpdate = true;
   }
 
+  private recolorOpenTerrainChunk(slot: OpenChunkSlot): void {
+    const pos = slot.terrainGeo.attributes.position as THREE.BufferAttribute;
+    const col = slot.terrainGeo.attributes.color as THREE.BufferAttribute;
+    const norm = slot.terrainGeo.attributes.normal as THREE.BufferAttribute;
+    const season = SEASON_PRESETS[this.currentSeason];
+
+    const [mr0, mg0, mb0] = this.currentMood.grassTint;
+    const [mm0, mm1, mm2] = this.currentMood.meadowTint;
+    const [rr0, rg0, rb0] = this.currentMood.rockTint;
+
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i);
+      const y = pos.getY(i);
+      const z = pos.getZ(i);
+      const ny = norm ? norm.getY(i) : 1;
+      const biomeBlend = openWorldBiomeBlendAt(x, z);
+      const b1 = BIOME_PRESETS[biomeBlend.primary];
+      const b2 = BIOME_PRESETS[biomeBlend.secondary];
+
+      this._grass.setRGB(
+        ((mr0 * 0.45 + b1.grassTint[0] * 0.55) / 255) * season.grassMul[0],
+        ((mg0 * 0.45 + b1.grassTint[1] * 0.55) / 255) * season.grassMul[1],
+        ((mb0 * 0.45 + b1.grassTint[2] * 0.55) / 255) * season.grassMul[2],
+        THREE.SRGBColorSpace,
+      );
+      this._grassB.setRGB(
+        ((mr0 * 0.45 + b2.grassTint[0] * 0.55) / 255) * season.grassMul[0],
+        ((mg0 * 0.45 + b2.grassTint[1] * 0.55) / 255) * season.grassMul[1],
+        ((mb0 * 0.45 + b2.grassTint[2] * 0.55) / 255) * season.grassMul[2],
+        THREE.SRGBColorSpace,
+      );
+      this._grass.lerp(this._grassB, biomeBlend.t);
+
+      this._meadow.setRGB(
+        ((mm0 * 0.45 + b1.meadowTint[0] * 0.55) / 255) * season.meadowMul[0],
+        ((mm1 * 0.45 + b1.meadowTint[1] * 0.55) / 255) * season.meadowMul[1],
+        ((mm2 * 0.45 + b1.meadowTint[2] * 0.55) / 255) * season.meadowMul[2],
+        THREE.SRGBColorSpace,
+      );
+      this._meadowB.setRGB(
+        ((mm0 * 0.45 + b2.meadowTint[0] * 0.55) / 255) * season.meadowMul[0],
+        ((mm1 * 0.45 + b2.meadowTint[1] * 0.55) / 255) * season.meadowMul[1],
+        ((mm2 * 0.45 + b2.meadowTint[2] * 0.55) / 255) * season.meadowMul[2],
+        THREE.SRGBColorSpace,
+      );
+      this._meadow.lerp(this._meadowB, biomeBlend.t);
+
+      this._rock.setRGB(
+        (rr0 * 0.5 + b1.rockTint[0] * 0.5) / 255,
+        (rg0 * 0.5 + b1.rockTint[1] * 0.5) / 255,
+        (rb0 * 0.5 + b1.rockTint[2] * 0.5) / 255,
+        THREE.SRGBColorSpace,
+      );
+      this._rockB.setRGB(
+        (rr0 * 0.5 + b2.rockTint[0] * 0.5) / 255,
+        (rg0 * 0.5 + b2.rockTint[1] * 0.5) / 255,
+        (rb0 * 0.5 + b2.rockTint[2] * 0.5) / 255,
+        THREE.SRGBColorSpace,
+      );
+      this._rock.lerp(this._rockB, biomeBlend.t);
+
+      const patch = 0.5 + 0.5 * fbm2D(x * 0.011 + 3.2, z * 0.011 - 1.7, 2);
+      this._color.copy(this._grass).lerp(this._meadow, patch * 0.78);
+
+      if (season.snowAmount > 0.05) {
+        const snowMask = smoothstep(14, 30, y) * season.snowAmount;
+        this._color.lerp(this._snow, snowMask * 0.72);
+      }
+
+      const crestLift = smoothstep(14, 36, y) * 0.05;
+      this._color.offsetHSL(0, 0, crestLift);
+
+      const slopeRock = smoothstep(0.75, 0.45, ny);
+      this._color.lerp(this._rock, slopeRock * 0.78);
+
+      const shoreMask = 1 - smoothstep(OPEN_WORLD_WATER_LEVEL - 0.6, OPEN_WORLD_WATER_LEVEL + 2.6, y);
+      this._color.lerp(this._shore, shoreMask * 0.85);
+
+      col.setXYZ(i, this._color.r, this._color.g, this._color.b);
+    }
+    col.needsUpdate = true;
+  }
+
+  private populateOpenChunk(slot: OpenChunkSlot, cx: number, cz: number): void {
+    slot.cx = cx;
+    slot.cz = cz;
+    slot.key = `${cx},${cz}`;
+    slot.obstacles.length = 0;
+
+    const xStart = cx * OPEN_CHUNK_SIZE;
+    const zStart = cz * OPEN_CHUNK_SIZE;
+    const season = SEASON_PRESETS[this.currentSeason];
+    const biome = BIOME_PRESETS[openWorldBiomeBlendAt(xStart + OPEN_CHUNK_SIZE * 0.5, zStart + OPEN_CHUNK_SIZE * 0.5).primary];
+
+    const tPos = slot.terrainGeo.attributes.position as THREE.BufferAttribute;
+    let ptr = 0;
+    for (let iz = 0; iz <= OPEN_SEG; iz++) {
+      const z = zStart + (iz / OPEN_SEG) * OPEN_CHUNK_SIZE;
+      for (let ix = 0; ix <= OPEN_SEG; ix++) {
+        const x = xStart + (ix / OPEN_SEG) * OPEN_CHUNK_SIZE;
+        const y = openWorldHeightAt(x, z);
+        tPos.setXYZ(ptr++, x, y, z);
+      }
+    }
+    tPos.needsUpdate = true;
+    slot.terrainGeo.computeVertexNormals();
+    this.recolorOpenTerrainChunk(slot);
+
+    // Landmarks (red barns & ridge wind turbines)
+    while (slot.propGroup.children.length > 0) {
+      const child = slot.propGroup.children.pop()!;
+      child.traverse((node) => {
+        if (node instanceof THREE.Mesh) node.geometry.dispose();
+      });
+    }
+    slot.turbineBlades.length = 0;
+    const seedBase = cx * 73856093 ^ cz * 19349663;
+    const landmarkRoll = hash1(seedBase * 0.0001 + 13.7);
+    const lx = xStart + hash2(cx * 17 + 3, cz * 29 + 5) * OPEN_CHUNK_SIZE;
+    const lz = zStart + hash2(cx * 31 + 7, cz * 13 + 11) * OPEN_CHUNK_SIZE;
+    if (isSafeForOpenScenery(lx, lz)) {
+      const ly = openWorldHeightAt(lx, lz);
+      if (landmarkRoll > 0.88 && ly > 16) {
+        const tower = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.68, 22, 8), this.turbineMat);
+        tower.position.set(lx, ly + 10.5, lz);
+        tower.castShadow = true;
+        slot.propGroup.add(tower);
+
+        const hub = new THREE.Group();
+        hub.position.set(lx, ly + 21.4, lz + 0.5);
+        const bladeGeo = new THREE.BoxGeometry(0.45, 7.6, 0.14);
+        bladeGeo.translate(0, 3.8, 0);
+        for (let b = 0; b < 3; b++) {
+          const blade = new THREE.Mesh(b === 0 ? bladeGeo : bladeGeo.clone(), this.turbineMat);
+          blade.rotation.z = (b * Math.PI * 2) / 3;
+          hub.add(blade);
+        }
+        hub.rotation.z = landmarkRoll * Math.PI;
+        slot.propGroup.add(hub);
+        slot.turbineBlades.push(hub);
+      } else if (landmarkRoll < 0.09) {
+        const barn = new THREE.Group();
+        barn.position.set(lx, ly, lz);
+        barn.rotation.y = landmarkRoll * Math.PI * 20;
+        const base = new THREE.Mesh(new THREE.BoxGeometry(8.2, 4.6, 11.4), this.barnWallMat);
+        base.position.y = 2.1;
+        base.castShadow = true;
+        base.receiveShadow = true;
+        barn.add(base);
+        const roof = new THREE.Mesh(new THREE.ConeGeometry(6.9, 3.2, 4), this.barnRoofMat);
+        roof.position.y = 5.95;
+        roof.rotation.y = Math.PI / 4;
+        roof.scale.set(1.0, 1.0, 1.38);
+        roof.castShadow = true;
+        barn.add(roof);
+        slot.propGroup.add(barn);
+      }
+    }
+
+    this.hideRange(this.openPineMesh, slot.pineRange);
+    this.hideRange(this.openCypressMesh, slot.cypressRange);
+    this.hideRange(this.openFlowerMesh, slot.flowerRange);
+    this.hideRange(this.openRockMesh, slot.rockRange);
+
+    let pineIdx = slot.pineRange[0];
+    let cypressIdx = slot.cypressRange[0];
+    let flowerIdx = slot.flowerRange[0];
+    let rockIdx = slot.rockRange[0];
+
+    const attempts = Math.round(24 + 14 * biome.treeDensity);
+    for (let i = 0; i < attempts; i++) {
+      const hA = hash2(cx * 37 + i * 3, cz * 53 + i);
+      const hB = hash2(cx * 19 + i, cz * 41 + i * 5);
+      const hC = hash2(cx * 61 + i, cz * 17 + i * 7);
+      const hD = hash2(cx * 11 + i * 2, cz * 67 + i);
+      const px = xStart + hA * OPEN_CHUNK_SIZE;
+      const pz = zStart + hB * OPEN_CHUNK_SIZE;
+      if (!isSafeForOpenScenery(px, pz)) continue;
+      const py = openWorldHeightAt(px, pz);
+      const grove = 0.5 + 0.5 * fbm2D(px * 0.017, pz * 0.017, 2);
+
+      if (hD < 0.44 && pineIdx < slot.pineRange[1] && grove > 0.34) {
+        const sc = 0.85 + hC * 0.7;
+        this._dummy.position.set(px, py - 0.18, pz);
+        this._dummy.rotation.set((hA - 0.5) * 0.06, hB * Math.PI * 2, (hC - 0.5) * 0.06);
+        this._dummy.scale.set(sc, sc * (0.9 + hA * 0.25), sc);
+        this._dummy.updateMatrix();
+        this.openPineMesh.setMatrixAt(pineIdx, this._dummy.matrix);
+        this._color.setHex(season.foliageTint[i % season.foliageTint.length]);
+        this.openPineMesh.setColorAt(pineIdx, this._color);
+        slot.obstacles.push({ x: px, z: pz, radius: 0.72 * sc });
+        pineIdx++;
+      } else if (hD >= 0.44 && hD < 0.66 && cypressIdx < slot.cypressRange[1]) {
+        const sc = 0.82 + hA * 0.56;
+        this._dummy.position.set(px, py - 0.15, pz);
+        this._dummy.rotation.set(0, hB * Math.PI * 2, 0);
+        this._dummy.scale.set(sc, sc * (0.92 + hD * 0.24), sc);
+        this._dummy.updateMatrix();
+        this.openCypressMesh.setMatrixAt(cypressIdx, this._dummy.matrix);
+        this._color.setHex(season.foliageTint[(i + 1) % season.foliageTint.length]);
+        this.openCypressMesh.setColorAt(cypressIdx, this._color);
+        slot.obstacles.push({ x: px, z: pz, radius: 0.65 * sc });
+        cypressIdx++;
+      } else if (hD >= 0.66 && hD < 0.86 && flowerIdx < slot.flowerRange[1]) {
+        const sc = 0.85 + hC * 0.7;
+        this._dummy.position.set(px, py - 0.02, pz);
+        this._dummy.rotation.set(0, hA * Math.PI * 2, 0);
+        this._dummy.scale.set(sc, sc * (0.85 + hB * 0.35), sc);
+        this._dummy.updateMatrix();
+        this.openFlowerMesh.setMatrixAt(flowerIdx, this._dummy.matrix);
+        this._color.setHex(season.flowerPalette[i % season.flowerPalette.length]);
+        this.openFlowerMesh.setColorAt(flowerIdx, this._color);
+        flowerIdx++;
+      } else if (rockIdx < slot.rockRange[1]) {
+        const sc = 0.6 + hC * 1.5;
+        this._dummy.position.set(px, py - sc * 0.18, pz);
+        this._dummy.rotation.set(hA * 0.3, hB * Math.PI * 2, hC * 0.3);
+        this._dummy.scale.set(sc * 1.15, sc * (0.72 + hD * 0.38), sc);
+        this._dummy.updateMatrix();
+        this.openRockMesh.setMatrixAt(rockIdx, this._dummy.matrix);
+        slot.obstacles.push({ x: px, z: pz, radius: 0.95 * sc });
+        rockIdx++;
+      }
+    }
+  }
+
+  private updateLakeWaterSheets(playerS: number): void {
+    const minS = playerS - CHUNKS_BEHIND * CHUNK_LENGTH - LAKE_HALF_LEN;
+    const maxS = playerS + this.chunksAhead * CHUNK_LENGTH + LAKE_HALF_LEN;
+    const firstIdx = Math.max(0, Math.floor((minS - FIRST_LAKE_CENTER) / LAKE_PERIOD));
+    let used = 0;
+    for (let idx = firstIdx; idx < firstIdx + LAKE_WATER_POOL + 2 && used < this.lakeWaterMeshes.length; idx++) {
+      const centerS = FIRST_LAKE_CENTER + idx * LAKE_PERIOD;
+      if (centerS + LAKE_HALF_LEN < minS) continue;
+      if (centerS - LAKE_HALF_LEN > maxS) break;
+      const lake = getLakeZoneAt(centerS);
+      const wm = this.lakeWaterMeshes[used++];
+      wm.visible = true;
+      wm.position.set(roadCenterX(centerS), lake.waterLevel, -centerS);
+    }
+    for (let i = used; i < this.lakeWaterMeshes.length; i++) {
+      this.lakeWaterMeshes[i].visible = false;
+    }
+  }
+
   update(carX: number, carY: number, carZ: number, elapsedTime: number, dt = 0.016): void {
     this.windUniforms.uTime.value = elapsedTime;
     this.windUniforms.uWind.value = this.windStrength;
 
     this.mountainNear.position.set(carX, Math.min(carY * 0.35, 18), carZ);
     this.mountainFar.position.set(carX, Math.min(carY * 0.25, 22), carZ);
-    this.waterMat.roughness = 0.14 + Math.sin(elapsedTime * 1.4) * 0.03;
+    this.waterMat.roughness = 0.14 + Math.sin(elapsedTime * 1.35) * 0.028;
 
     const wetLerp = 1 - Math.exp(-3.5 * dt);
     this.roadShaderUniforms.uWetness.value += (this.targetWetness - this.roadShaderUniforms.uWetness.value) * wetLerp;
@@ -1441,7 +1870,8 @@ export class WorldChunkManager {
 
     // Spin active wind turbines gently
     const spin = dt * (0.45 + this.windStrength * 0.85);
-    for (const slot of this.slots) {
+    const activeTurbineList = this.mode === 'open' ? this.openSlots : this.slots;
+    for (const slot of activeTurbineList) {
       for (const hub of slot.turbineBlades) {
         hub.rotation.z -= spin;
       }
@@ -1451,13 +1881,68 @@ export class WorldChunkManager {
     for (const b of this.birds) {
       b.angle += b.speed * dt;
       const bx = carX + Math.cos(b.angle) * b.radius;
-      const bz = carZ - 65 + Math.sin(b.angle) * b.radius;
+      const bz = carZ - (this.mode === 'open' ? 20 : 65) + Math.sin(b.angle) * b.radius;
       const by = carY + b.heightOffset + Math.sin(elapsedTime * 0.9 + b.flapPhase) * 2.4;
       b.group.position.set(bx, by, bz);
       b.group.rotation.y = -b.angle + Math.PI;
       const flap = Math.sin(elapsedTime * 5.2 + b.flapPhase) * 0.42;
       b.leftWing.rotation.z = flap;
       b.rightWing.rotation.z = -flap;
+    }
+
+    if (this.mode === 'open') {
+      // Snap single vast water plane around player on a 16m grid (zero overlap, zero z-fighting)
+      this.openWaterMesh.position.set(
+        Math.round(carX / 16) * 16,
+        OPEN_WORLD_WATER_LEVEL,
+        Math.round(carZ / 16) * 16,
+      );
+
+      const centerCx = Math.floor(carX / OPEN_CHUNK_SIZE);
+      const centerCz = Math.floor(carZ / OPEN_CHUNK_SIZE);
+      const centerKey = `${centerCx},${centerCz}`;
+      if (centerKey === this.lastOpenCenterKey) return;
+      this.lastOpenCenterKey = centerKey;
+
+      const wanted = new Set<string>();
+      for (let dz = -OPEN_GRID_RADIUS; dz <= OPEN_GRID_RADIUS; dz++) {
+        for (let dx = -OPEN_GRID_RADIUS; dx <= OPEN_GRID_RADIUS; dx++) {
+          wanted.add(`${centerCx + dx},${centerCz + dz}`);
+        }
+      }
+
+      const loaded = new Set<string>();
+      const freeSlots: OpenChunkSlot[] = [];
+      for (const slot of this.openSlots) {
+        if (wanted.has(slot.key)) {
+          loaded.add(slot.key);
+        } else {
+          freeSlots.push(slot);
+        }
+      }
+
+      let populated = false;
+      let freeIdx = 0;
+      for (let dz = -OPEN_GRID_RADIUS; dz <= OPEN_GRID_RADIUS; dz++) {
+        for (let dx = -OPEN_GRID_RADIUS; dx <= OPEN_GRID_RADIUS; dx++) {
+          const cx = centerCx + dx;
+          const cz = centerCz + dz;
+          const key = `${cx},${cz}`;
+          if (loaded.has(key) || freeIdx >= freeSlots.length) continue;
+          this.populateOpenChunk(freeSlots[freeIdx++], cx, cz);
+          populated = true;
+        }
+      }
+      if (populated) {
+        this.openPineMesh.instanceMatrix.needsUpdate = true;
+        if (this.openPineMesh.instanceColor) this.openPineMesh.instanceColor.needsUpdate = true;
+        this.openCypressMesh.instanceMatrix.needsUpdate = true;
+        if (this.openCypressMesh.instanceColor) this.openCypressMesh.instanceColor.needsUpdate = true;
+        this.openFlowerMesh.instanceMatrix.needsUpdate = true;
+        if (this.openFlowerMesh.instanceColor) this.openFlowerMesh.instanceColor.needsUpdate = true;
+        this.openRockMesh.instanceMatrix.needsUpdate = true;
+      }
+      return;
     }
 
     // Gentle oncoming ghost cruiser on opposite lane (recycles smoothly ahead)
@@ -1472,6 +1957,8 @@ export class WorldChunkManager {
     const gy = driveSurfaceAt(gx, gz).height;
     this.ghostCar.position.set(gx, gy, gz);
     this.ghostCar.rotation.y = gRoad.heading;
+
+    this.updateLakeWaterSheets(playerS);
 
     const centerChunk = Math.floor(playerS / CHUNK_LENGTH);
     if (centerChunk === this.lastCenterChunk) return;
@@ -1509,6 +1996,14 @@ export class WorldChunkManager {
         const child = slot.bridgeParapetGroup.children.pop()!;
         if (child instanceof THREE.Mesh) child.geometry.dispose();
       }
+      while (slot.propGroup.children.length > 0) {
+        const child = slot.propGroup.children.pop()!;
+        child.traverse((node) => {
+          if (node instanceof THREE.Mesh) node.geometry.dispose();
+        });
+      }
+    }
+    for (const slot of this.openSlots) {
       while (slot.propGroup.children.length > 0) {
         const child = slot.propGroup.children.pop()!;
         child.traverse((node) => {

@@ -1,10 +1,12 @@
 import {
   ROAD_HALF_WIDTH,
   driveSurfaceAt,
+  openWorldHeightAt,
+  openWorldSurfaceAt,
   roadCenterX,
   sampleRoadAt,
 } from './worldMath';
-import { SurfaceType } from './types';
+import { GameMode, SurfaceType } from './types';
 
 export interface CarInput {
   throttle: boolean;
@@ -70,6 +72,7 @@ export interface CarState {
   onRoad: boolean;
   onBridge: boolean;
   onShoulder: boolean;
+  inWater: boolean;
   surface: SurfaceType;
   drifting: boolean;
   braking: boolean;
@@ -98,9 +101,56 @@ const SURFACE_PHYSICS: Record<SurfaceType, { grip: number; drag: number }> = {
   bridge: { grip: 0.88, drag: 0.105 },
   gravel: { grip: 0.62, drag: 0.2 },
   grass: { grip: 0.5, drag: 0.34 },
+  water: { grip: 0.56, drag: 0.92 },
 };
 
-export function createInitialCarState(startS = 0): CarState {
+export function createInitialCarState(startS = 0, mode: GameMode = 'road', openX = 0, openZ = 0): CarState {
+  if (mode === 'open') {
+    const surf = openWorldSurfaceAt(openX, openZ);
+    return {
+      x: openX,
+      y: surf.height,
+      z: openZ,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      heading: 0,
+      angularVel: 0,
+      steerAngle: 0,
+      speed: 0,
+      wheelSpin: 0,
+      suspOffset: 0,
+      suspVel: 0,
+      wheelCompress: [0, 0, 0, 0],
+      wheelGrounded: [true, true, true, true],
+      pitch: 0,
+      pitchVel: 0,
+      roll: 0,
+      rollVel: 0,
+      groundPitch: 0,
+      groundRoll: 0,
+      longLoad: 0,
+      latLoad: 0,
+      rpmRatio: 0.12,
+      engineLoad: 0,
+      grounded: true,
+      onRoad: false,
+      onBridge: false,
+      onShoulder: false,
+      inWater: surf.inWater,
+      surface: surf.inWater ? 'water' : 'grass',
+      drifting: false,
+      braking: false,
+      distance: 0,
+      slip: 0,
+      suspImpulse: 0,
+      resetBlend: 0,
+      resetTargetX: openX,
+      resetTargetZ: openZ,
+      resetTargetHeading: 0,
+      cruiseSpeed: CRUISE_DEFAULT,
+    };
+  }
   const road = sampleRoadAt(startS);
   const laneOffset = 1.65;
   const x = road.x + road.rx * laneOffset;
@@ -137,6 +187,7 @@ export function createInitialCarState(startS = 0): CarState {
     onRoad: true,
     onBridge: surf.onBridge,
     onShoulder: false,
+    inWater: surf.inWater,
     surface: surf.onBridge ? 'bridge' : 'dry',
     drifting: false,
     braking: false,
@@ -158,8 +209,39 @@ export function wrapAngle(angle: number): number {
   return a;
 }
 
-/** Smoothly settles car back onto the nearest road lane center. */
-export function triggerRoadReset(state: CarState): void {
+/** Smoothly settles car back onto the nearest road lane center (or dry ground in open world). */
+export function triggerRoadReset(state: CarState, mode: GameMode = 'road'): void {
+  if (mode === 'open') {
+    // Search outward in a gentle spiral for dry level meadow nearby
+    let tx = state.x;
+    let tz = state.z;
+    let found = !openWorldSurfaceAt(tx, tz).inWater;
+    for (let ring = 1; ring <= 8 && !found; ring++) {
+      const r = ring * 18;
+      for (let i = 0; i < 8; i++) {
+        const a = (i / 8) * Math.PI * 2;
+        const cx = state.x + Math.cos(a) * r;
+        const cz = state.z + Math.sin(a) * r;
+        if (!openWorldSurfaceAt(cx, cz).inWater) {
+          tx = cx;
+          tz = cz;
+          found = true;
+          break;
+        }
+      }
+    }
+    if (!found) {
+      tx = 0;
+      tz = 0;
+    }
+    state.resetTargetX = tx;
+    state.resetTargetZ = tz;
+    state.resetTargetHeading = state.heading;
+    state.resetBlend = 1.0;
+    state.angularVel = 0;
+    return;
+  }
+
   const s = Math.max(0, -state.z);
   const road = sampleRoadAt(s);
   const laneOffset = 1.65;
@@ -197,6 +279,7 @@ export function stepCarPhysics(
     isWet?: boolean;
     pureZen?: boolean;
     tuning?: VehicleTuning;
+    mode?: GameMode;
   },
 ): void {
   const safeDt = Math.min(Math.max(dt, 0), 0.05);
@@ -205,12 +288,17 @@ export function stepCarPhysics(
   const tuning = options?.tuning ?? DEFAULT_TUNING;
   const isWet = Boolean(options?.isWet);
   const pureZen = Boolean(options?.pureZen);
+  const mode: GameMode = options?.mode ?? 'road';
+  const isOpen = mode === 'open';
   const effectiveCruise = pureZen ? true : autoCruise;
   const allowHandbrake = !pureZen;
 
+  const querySurface = (qx: number, qz: number, qy?: number) =>
+    isOpen ? openWorldSurfaceAt(qx, qz) : driveSurfaceAt(qx, qz, qy);
+
   state.suspImpulse = 0;
 
-  // Smooth Hermite-like recovery transition back to road center
+  // Smooth Hermite-like recovery transition back to road center / dry meadow
   if (state.resetBlend > 0) {
     const k = 1 - Math.exp(-7.5 * safeDt);
     state.x += (state.resetTargetX - state.x) * k;
@@ -223,13 +311,14 @@ export function stepCarPhysics(
     state.angularVel *= Math.exp(-8.0 * safeDt);
     state.resetBlend = Math.max(0, state.resetBlend - safeDt * 1.65);
 
-    const surf = driveSurfaceAt(state.x, state.z);
+    const surf = querySurface(state.x, state.z);
     state.y = surf.height;
     state.vy = 0;
     state.grounded = true;
     state.onRoad = surf.onRoad;
     state.onBridge = surf.onBridge;
     state.onShoulder = surf.onShoulder;
+    state.inWater = surf.inWater;
     state.drifting = false;
     state.slip = 0;
     state.wheelCompress = [0, 0, 0, 0];
@@ -256,32 +345,58 @@ export function stepCarPhysics(
   let brakeAmt = !pureZen && input.brake ? 1 : 0;
 
   if (effectiveCruise) {
-    // Speed-scaled pure-pursuit lookahead + curvature feedforward (zero oscillation on tight bends)
-    const lookDist = 11.5 + Math.min(Math.abs(fwdSpeed) * 0.62, 18.0);
-    const targetS = Math.max(0, -state.z + lookDist);
-    const targetRoad = sampleRoadAt(targetS);
-    const nearRoad = sampleRoadAt(Math.max(0, -state.z + 4.0));
-    const laneOffset = 1.65;
-    const tx = targetRoad.x + targetRoad.rx * laneOffset;
-    const tz = targetRoad.z + targetRoad.rz * laneOffset;
-
-    if (!userSteering) {
-      const desiredHeading = Math.atan2(-(tx - state.x), -(tz - state.z));
-      const err = wrapAngle(desiredHeading - state.heading);
-      const feedforward = -nearRoad.curvature * 14.0;
-      steerTarget = Math.max(-1, Math.min(1, err * 2.15 + feedforward));
-    }
-
-    const curveSlow = Math.min(Math.abs(targetRoad.curvature) * 190, 6.0);
-    const desiredSpeed = Math.max(10.0, Math.min(tuning.maxSpeedMs, state.cruiseSpeed) - curveSlow);
-    if (!pureZen && input.throttle) {
-      throttleAmt = 1;
-    } else if (!pureZen && input.brake) {
-      brakeAmt = 1;
+    if (isOpen) {
+      // Gentle open-world roaming cruise: glides forward, nudging softly away from lakes & steep ridges
+      if (!userSteering) {
+        const probeDist = 24.0;
+        const leftSurf = openWorldSurfaceAt(state.x + (fx * 0.85 - rx * 0.55) * probeDist, state.z + (fz * 0.85 - rz * 0.55) * probeDist);
+        const rightSurf = openWorldSurfaceAt(state.x + (fx * 0.85 + rx * 0.55) * probeDist, state.z + (fz * 0.85 + rz * 0.55) * probeDist);
+        const aheadSurf = openWorldSurfaceAt(state.x + fx * probeDist, state.z + fz * probeDist);
+        const leftH = openWorldHeightAt(state.x + (fx * 0.85 - rx * 0.55) * probeDist, state.z + (fz * 0.85 - rz * 0.55) * probeDist);
+        const rightH = openWorldHeightAt(state.x + (fx * 0.85 + rx * 0.55) * probeDist, state.z + (fz * 0.85 + rz * 0.55) * probeDist);
+        const preferLeft = (rightSurf.inWater ? 1 : 0) - (leftSurf.inWater ? 1 : 0);
+        if (aheadSurf.inWater) {
+          steerTarget = preferLeft !== 0 ? preferLeft * 0.72 : leftH >= rightH ? 0.65 : -0.65;
+        } else {
+          steerTarget = Math.max(-0.45, Math.min(0.45, (leftH - rightH) * 0.035));
+        }
+      }
+      const desiredSpeed = Math.max(10.0, Math.min(tuning.maxSpeedMs, state.cruiseSpeed * 0.85));
+      if (!pureZen && input.throttle) throttleAmt = 1;
+      else if (!pureZen && input.brake) brakeAmt = 1;
+      else {
+        const speedErr = desiredSpeed - fwdSpeed;
+        if (speedErr > 0.3) throttleAmt = Math.min(1, speedErr * 0.3);
+        else if (speedErr < -1.2) brakeAmt = Math.min(0.45, -speedErr * 0.16);
+      }
     } else {
-      const speedErr = desiredSpeed - fwdSpeed;
-      if (speedErr > 0.3) throttleAmt = Math.min(1, speedErr * 0.28);
-      else if (speedErr < -1.2) brakeAmt = Math.min(0.45, -speedErr * 0.16);
+      // Speed-scaled pure-pursuit lookahead + curvature feedforward (zero oscillation on tight bends)
+      const lookDist = 11.5 + Math.min(Math.abs(fwdSpeed) * 0.62, 18.0);
+      const targetS = Math.max(0, -state.z + lookDist);
+      const targetRoad = sampleRoadAt(targetS);
+      const nearRoad = sampleRoadAt(Math.max(0, -state.z + 4.0));
+      const laneOffset = 1.65;
+      const tx = targetRoad.x + targetRoad.rx * laneOffset;
+      const tz = targetRoad.z + targetRoad.rz * laneOffset;
+
+      if (!userSteering) {
+        const desiredHeading = Math.atan2(-(tx - state.x), -(tz - state.z));
+        const err = wrapAngle(desiredHeading - state.heading);
+        const feedforward = -nearRoad.curvature * 14.0;
+        steerTarget = Math.max(-1, Math.min(1, err * 2.15 + feedforward));
+      }
+
+      const curveSlow = Math.min(Math.abs(targetRoad.curvature) * 190, 6.0);
+      const desiredSpeed = Math.max(10.0, Math.min(tuning.maxSpeedMs, state.cruiseSpeed) - curveSlow);
+      if (!pureZen && input.throttle) {
+        throttleAmt = 1;
+      } else if (!pureZen && input.brake) {
+        brakeAmt = 1;
+      } else {
+        const speedErr = desiredSpeed - fwdSpeed;
+        if (speedErr > 0.3) throttleAmt = Math.min(1, speedErr * 0.28);
+        else if (speedErr < -1.2) brakeAmt = Math.min(0.45, -speedErr * 0.16);
+      }
     }
   }
 
@@ -291,19 +406,22 @@ export function stepCarPhysics(
   state.steerAngle += (steerTarget * maxSteerAngle - state.steerAngle) * steerLerp;
 
   // Determine exact driving surface under vehicle
-  const surfBefore = driveSurfaceAt(state.x, state.z);
+  const surfBefore = querySurface(state.x, state.z, state.y);
   state.onRoad = surfBefore.onRoad;
   state.onBridge = surfBefore.onBridge;
   state.onShoulder = surfBefore.onShoulder;
-  state.surface = surfBefore.onBridge
-    ? 'bridge'
-    : surfBefore.onRoad
-      ? isWet
-        ? 'wet'
-        : 'dry'
-      : surfBefore.onShoulder
-        ? 'gravel'
-        : 'grass';
+  state.inWater = surfBefore.inWater;
+  state.surface = surfBefore.inWater
+    ? 'water'
+    : surfBefore.onBridge
+      ? 'bridge'
+      : surfBefore.onRoad
+        ? isWet
+          ? 'wet'
+          : 'dry'
+        : surfBefore.onShoulder
+          ? 'gravel'
+          : 'grass';
 
   const surfSpec = SURFACE_PHYSICS[state.surface];
   const aeroDrag = 0.0085 * fwdSpeed * Math.abs(fwdSpeed);
@@ -391,54 +509,72 @@ export function stepCarPhysics(
   state.x += state.vx * safeDt;
   state.z += state.vz * safeDt;
 
-  // Prevent reversing off the world start
-  if (state.z > 18) {
-    state.z = 18;
-    if (state.vz > 0) state.vz = 0;
-  }
+  if (!isOpen) {
+    // Prevent reversing off the world start in road mode
+    if (state.z > 18) {
+      state.z = 18;
+      if (state.vz > 0) state.vz = 0;
+    }
 
-  // Soft steering boundary corridor instead of jarring teleport
-  const sNow = Math.max(0, -state.z);
-  const roadCx = roadCenterX(sNow);
-  const offDist = state.x - roadCx;
-  if (Math.abs(offDist) > MAX_OFFROAD_DIST - 14) {
-    const pushDir = -Math.sign(offDist);
-    const pushRatio = Math.min(1, (Math.abs(offDist) - (MAX_OFFROAD_DIST - 14)) / 14);
-    state.vx += pushDir * pushRatio * 14.0 * safeDt;
-    if (Math.abs(offDist) > MAX_OFFROAD_DIST) {
-      state.x = roadCx + Math.sign(offDist) * MAX_OFFROAD_DIST;
-      if (state.vx * Math.sign(offDist) > 0) state.vx *= -0.15;
+    // Soft steering boundary corridor instead of jarring teleport
+    const sNow = Math.max(0, -state.z);
+    const roadCx = roadCenterX(sNow);
+    const offDist = state.x - roadCx;
+    if (Math.abs(offDist) > MAX_OFFROAD_DIST - 14) {
+      const pushDir = -Math.sign(offDist);
+      const pushRatio = Math.min(1, (Math.abs(offDist) - (MAX_OFFROAD_DIST - 14)) / 14);
+      state.vx += pushDir * pushRatio * 14.0 * safeDt;
+      if (Math.abs(offDist) > MAX_OFFROAD_DIST) {
+        state.x = roadCx + Math.sign(offDist) * MAX_OFFROAD_DIST;
+        if (state.vx * Math.sign(offDist) > 0) state.vx *= -0.15;
+      }
     }
   }
 
-  // Forgiving bridge guardrail bounce
-  const surf = driveSurfaceAt(state.x, state.z);
-  if (surf.road.isBridge && Math.abs(surf.lateralOffset) > ROAD_HALF_WIDTH + 0.15) {
-    const clampedLat = Math.sign(surf.lateralOffset) * (ROAD_HALF_WIDTH + 0.15);
-    state.x = surf.road.x + surf.road.rx * clampedLat;
-    state.z = surf.road.z + surf.road.rz * clampedLat;
-    const vn = state.vx * surf.road.rx + state.vz * surf.road.rz;
-    state.vx -= surf.road.rx * vn * 1.15;
-    state.vz -= surf.road.rz * vn * 1.15;
-    state.suspImpulse = Math.max(state.suspImpulse, 0.25);
+  const surf = querySurface(state.x, state.z, state.y);
+
+  // Forgiving bridge guardrail bounce (only when car is actually up at bridge deck height!)
+  if (!isOpen && 'road' in surf) {
+    const roadSurf = surf as ReturnType<typeof driveSurfaceAt>;
+    if (
+      roadSurf.road.isBridge &&
+      !roadSurf.inWater &&
+      Math.abs(state.y - roadSurf.road.y) < 2.2 &&
+      Math.abs(roadSurf.lateralOffset) > ROAD_HALF_WIDTH + 0.15
+    ) {
+      const clampedLat = Math.sign(roadSurf.lateralOffset) * (ROAD_HALF_WIDTH + 0.15);
+      state.x = roadSurf.road.x + roadSurf.road.rx * clampedLat;
+      state.z = roadSurf.road.z + roadSurf.road.rz * clampedLat;
+      const vn = state.vx * roadSurf.road.rx + state.vz * roadSurf.road.rz;
+      state.vx -= roadSurf.road.rx * vn * 1.15;
+      state.vz -= roadSurf.road.rz * vn * 1.15;
+      state.suspImpulse = Math.max(state.suspImpulse, 0.25);
+    }
   }
 
   state.distance += Math.hypot(state.x - prevX, state.z - prevZ);
   state.wheelSpin += (fwdSpeed / 0.36) * safeDt;
 
-  // Vertical terrain contact + soft crest airtime
+  // Vertical terrain contact + soft crest airtime (clamped so discontinuities can NEVER launch the car)
   const nextHeight = surf.height;
   const wasGrounded = state.grounded;
   if (state.grounded) {
+    const heightDelta = nextHeight - state.y;
     const expectedFollowY = state.y + state.vy * safeDt;
-    if (expectedFollowY > nextHeight + 0.22 && state.vy > 0.8) {
+    if (expectedFollowY > nextHeight + 0.28 && state.vy > 1.2 && !surf.inWater) {
+      state.vy = Math.min(state.vy, 4.8);
       state.grounded = false;
+    } else if (heightDelta > 0.65) {
+      // Smoothly climb steep banks/steps instead of snapping & computing giant upward vy
+      state.y += Math.min(heightDelta, 10.0 * safeDt);
+      state.vy = 2.0;
     } else {
       const prevVy = state.vy;
-      state.vy = (nextHeight - state.y) / safeDt;
-      const dv = state.vy - prevVy;
-      if (Math.abs(dv) > 2.2) {
-        state.suspVel -= dv * 0.14;
+      const clampedVy = Math.max(-10.0, Math.min(6.0, heightDelta / safeDt));
+      state.vy = clampedVy;
+      const dv = clampedVy - prevVy;
+      if (Math.abs(dv) > 2.4) {
+        state.suspVel -= Math.max(-6, Math.min(6, dv)) * 0.12;
         state.suspImpulse = Math.max(state.suspImpulse, Math.min(1, Math.abs(dv) * 0.08));
       }
       state.y = nextHeight;
@@ -446,7 +582,7 @@ export function stepCarPhysics(
   }
 
   if (!state.grounded) {
-    state.vy -= GRAVITY * safeDt;
+    state.vy = Math.max(-32.0, Math.min(8.0, state.vy - GRAVITY * safeDt));
     state.y += state.vy * safeDt;
     if (state.y <= nextHeight) {
       const impact = Math.max(0, -state.vy);
@@ -458,6 +594,12 @@ export function stepCarPhysics(
         state.suspImpulse = Math.max(state.suspImpulse, Math.min(1, impact * 0.2));
       }
     }
+  }
+
+  // Absolute altitude safety rail so no terrain seam can ever fling the car into the sky
+  if (state.y > nextHeight + 9.5) {
+    state.y = nextHeight + 9.5;
+    if (state.vy > 0) state.vy = 0;
   }
 
   // Body vertical spring-damper suspension (also reacts to suspImpulse squash)
@@ -477,7 +619,7 @@ export function stepCarPhysics(
     const [wxOff, wfOff] = wheelCoords[i];
     const wx = state.x + rx * wxOff + fx * wfOff;
     const wz = state.z + rz * wxOff + fz * wfOff;
-    const wh = driveSurfaceAt(wx, wz).height;
+    const wh = querySurface(wx, wz, state.y).height;
     const rel = wh - state.y;
     const targetComp = Math.max(-0.18, Math.min(0.2, rel + state.suspOffset * 0.5));
     state.wheelCompress[i] += (targetComp - state.wheelCompress[i]) * (1 - Math.exp(-18 * safeDt));
@@ -488,10 +630,10 @@ export function stepCarPhysics(
   state.longLoad = Math.max(-1, Math.min(1, longAccel / 14.0));
   state.latLoad = Math.max(-1, Math.min(1, (state.angularVel * fwdSpeed) / 16.0));
 
-  const aheadSurf = driveSurfaceAt(state.x + fx * 1.45, state.z + fz * 1.45);
-  const backSurf = driveSurfaceAt(state.x - fx * 1.45, state.z - fz * 1.45);
-  const leftSurf = driveSurfaceAt(state.x - rx * 0.85, state.z - rz * 0.85);
-  const rightSurf = driveSurfaceAt(state.x + rx * 0.85, state.z + rz * 0.85);
+  const aheadSurf = querySurface(state.x + fx * 1.45, state.z + fz * 1.45, state.y);
+  const backSurf = querySurface(state.x - fx * 1.45, state.z - fz * 1.45, state.y);
+  const leftSurf = querySurface(state.x - rx * 0.85, state.z - rz * 0.85, state.y);
+  const rightSurf = querySurface(state.x + rx * 0.85, state.z + rz * 0.85, state.y);
 
   state.groundPitch = Math.atan2(aheadSurf.height - backSurf.height, 2.9);
   state.groundRoll = Math.atan2(leftSurf.height - rightSurf.height, 1.7);
@@ -510,6 +652,7 @@ export function stepCarPhysics(
   state.onRoad = surf.onRoad;
   state.onBridge = surf.onBridge;
   state.onShoulder = surf.onShoulder;
+  state.inWater = surf.inWater;
 }
 
 /** Gentle soft deflection against nearby roadside trees/boulders (zero punishing crash). */

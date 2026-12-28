@@ -12,6 +12,10 @@ export const LAKE_PERIOD = 640.0;
 export const FIRST_LAKE_CENTER = 210.0;
 export const LAKE_HALF_LEN = 58.0;
 export const BRIDGE_HALF_LEN = 42.0;
+export const WATER_WADE_DEPTH = 0.42;
+
+export const OPEN_CHUNK_SIZE = 76.0;
+export const OPEN_WORLD_WATER_LEVEL = 6.8;
 
 const BIOME_ORDER: ReadonlyArray<BiomeId> = ['farmland', 'forest', 'coast', 'plateau', 'valley'];
 const BIOME_SPAN = 420.0;
@@ -275,8 +279,8 @@ export function terrainHeightAt(x: number, z: number): number {
   return (roadY - 0.12) * (1 - blend) + h * blend;
 }
 
-/** Driving surface query with clamped finite-difference normals for stability. */
-export function driveSurfaceAt(x: number, z: number): {
+/** Driving surface query with clamped finite-difference normals and safe water wading floor. */
+export function driveSurfaceAt(x: number, z: number, currentY?: number): {
   height: number;
   normalX: number;
   normalY: number;
@@ -284,6 +288,8 @@ export function driveSurfaceAt(x: number, z: number): {
   onRoad: boolean;
   onBridge: boolean;
   onShoulder: boolean;
+  inWater: boolean;
+  waterLevel: number;
   lateralOffset: number;
   road: RoadSample;
 } {
@@ -291,22 +297,32 @@ export function driveSurfaceAt(x: number, z: number): {
   const road = sampleRoadAt(s);
   const lateralOffset = (x - road.x) * road.rx + (z - road.z) * road.rz;
   const absLat = Math.abs(lateralOffset);
-  const onRoad = absLat <= ROAD_HALF_WIDTH + 0.45;
-  const onShoulder = !onRoad && absLat <= ROAD_HALF_WIDTH + SHOULDER_WIDTH + 0.5;
-  const onBridge = road.isBridge && absLat <= ROAD_HALF_WIDTH + 1.0;
+  const canStandOnBridge = currentY === undefined || currentY >= road.y - 1.85;
+  const onBridge = road.isBridge && absLat <= ROAD_HALF_WIDTH + 1.0 && canStandOnBridge;
+  const onRoad = absLat <= ROAD_HALF_WIDTH + 0.45 && (!road.isBridge || canStandOnBridge);
+  const onShoulder = !onRoad && absLat <= ROAD_HALF_WIDTH + SHOULDER_WIDTH + 0.5 && !road.isBridge;
 
   let height: number;
+  let inWater = false;
   if (onBridge || (onRoad && absLat <= ROAD_HALF_WIDTH)) {
     height = road.y + 0.04;
   } else {
     height = terrainHeightAt(x, z);
+    // Keep cars gently wading on a shallow buoyant floor inside lake basins
+    // instead of plunging straight to the submerged bed or cliff-jumping back up.
+    if (road.lakeFactor > 0.12 && height < road.waterLevel - WATER_WADE_DEPTH) {
+      height = road.waterLevel - WATER_WADE_DEPTH;
+      inWater = true;
+    } else if (road.lakeFactor > 0.12 && height < road.waterLevel + 0.05) {
+      inWater = true;
+    }
   }
 
   const e = 1.1;
-  const hL = heightQueryFast(x - e, z);
-  const hR = heightQueryFast(x + e, z);
-  const hD = heightQueryFast(x, z + e);
-  const hU = heightQueryFast(x, z - e);
+  const hL = heightQueryFast(x - e, z, currentY);
+  const hR = heightQueryFast(x + e, z, currentY);
+  const hD = heightQueryFast(x, z + e, currentY);
+  const hU = heightQueryFast(x, z - e, currentY);
   const nx = Math.max(-1.6, Math.min(1.6, hL - hR));
   const ny = 2 * e;
   const nz = Math.max(-1.6, Math.min(1.6, hU - hD));
@@ -320,20 +336,28 @@ export function driveSurfaceAt(x: number, z: number): {
     onRoad,
     onBridge,
     onShoulder,
+    inWater,
+    waterLevel: road.waterLevel,
     lateralOffset,
     road,
   };
 }
 
-function heightQueryFast(x: number, z: number): number {
+function heightQueryFast(x: number, z: number, currentY?: number): number {
   const s = -z;
   const cx = roadCenterX(s);
   const lake = getLakeZoneAt(s);
   const absDx = Math.abs(x - cx);
-  if (absDx <= ROAD_HALF_WIDTH + 0.35 && (lake.isBridge || absDx <= ROAD_HALF_WIDTH)) {
-    return roadCenterY(s) + 0.04;
+  const ry = roadCenterY(s);
+  const canStandOnBridge = currentY === undefined || currentY >= ry - 1.85;
+  if (absDx <= ROAD_HALF_WIDTH + 0.35 && ((lake.isBridge && canStandOnBridge) || (!lake.isBridge && absDx <= ROAD_HALF_WIDTH))) {
+    return ry + 0.04;
   }
-  return terrainHeightAt(x, z);
+  const h = terrainHeightAt(x, z);
+  if (lake.lakeFactor > 0.12 && h < lake.waterLevel - WATER_WADE_DEPTH) {
+    return lake.waterLevel - WATER_WADE_DEPTH;
+  }
+  return h;
 }
 
 /** Deterministic slope- and road-aware clearance check so trees/props never spawn on steep cliffs or water. */
@@ -376,4 +400,96 @@ export function getNearbyChunkObstacles(chunkIdx: number): ObstaclePoint[] {
     }
   }
   return obs;
+}
+
+// --- Open-World 360° Procedural Landscape ---
+
+/** Continuous multi-octave 2D heightfield for infinite free-roam exploration with coves, lakes & ridges. */
+export function openWorldHeightAt(x: number, z: number): number {
+  // Spawn meadow around origin (0, 0) stays gently elevated above water for a scenic start
+  const startDist = Math.hypot(x, z);
+  const startFlatten = 1 - smoothstep(18, 92, startDist);
+
+  const continent = fbm2D(x * 0.0014 - 4.2, z * 0.0014 + 7.1, 3, 2.0, 0.5);
+  const broad = fbm2D(x * 0.0031 + 12.6, z * 0.0031 - 9.4, 3, 2.05, 0.5);
+  const rolling = fbm2D(x * 0.0085 - 2.3, z * 0.0085 + 5.1, 3, 2.0, 0.45);
+  const detail = fbm2D(x * 0.022 + 8.1, z * 0.022 - 3.7, 2, 2.0, 0.38);
+
+  // Carve serene lakes and coastal inlets where low-frequency basin noise dips below 0
+  const basinNoise = fbm2D(x * 0.0022 + 21.5, z * 0.0022 - 14.3, 2, 2.0, 0.5);
+  const lakeCarve = smoothstep(-0.08, -0.34, basinNoise) * 14.5;
+
+  const natural = 13.5 + continent * 18.0 + broad * 15.5 + rolling * 6.5 + detail * 1.15 - lakeCarve;
+  const startMeadow = 12.8 + rolling * 1.1;
+  return natural * (1 - startFlatten) + startMeadow * startFlatten;
+}
+
+/** Smooth 2D biome blending across the open world using world-space coordinates. */
+export function openWorldBiomeBlendAt(x: number, z: number): BiomeBlend {
+  const n = 0.5 + 0.5 * fbm2D(x * 0.0011 + 33.7, z * 0.0011 - 19.2, 2, 2.0, 0.5);
+  const pos = Math.max(0, Math.min(0.999, n)) * BIOME_ORDER.length;
+  const idx = Math.floor(pos) % BIOME_ORDER.length;
+  const nextIdx = (idx + 1) % BIOME_ORDER.length;
+  const frac = pos - Math.floor(pos);
+  const t = smoothstep(0.62, 1.0, frac);
+  return {
+    primary: BIOME_ORDER[idx],
+    secondary: BIOME_ORDER[nextIdx],
+    t,
+  };
+}
+
+/** Open-world driving surface query with smooth wading floor in coves and lakes. */
+export function openWorldSurfaceAt(x: number, z: number): {
+  height: number;
+  normalX: number;
+  normalY: number;
+  normalZ: number;
+  onRoad: boolean;
+  onBridge: boolean;
+  onShoulder: boolean;
+  inWater: boolean;
+  waterLevel: number;
+  biome: BiomeId;
+  isVista: boolean;
+} {
+  const rawH = openWorldHeightAt(x, z);
+  const inWater = rawH < OPEN_WORLD_WATER_LEVEL + 0.06;
+  const height = Math.max(OPEN_WORLD_WATER_LEVEL - WATER_WADE_DEPTH, rawH);
+
+  const e = 1.25;
+  const hL = Math.max(OPEN_WORLD_WATER_LEVEL - WATER_WADE_DEPTH, openWorldHeightAt(x - e, z));
+  const hR = Math.max(OPEN_WORLD_WATER_LEVEL - WATER_WADE_DEPTH, openWorldHeightAt(x + e, z));
+  const hD = Math.max(OPEN_WORLD_WATER_LEVEL - WATER_WADE_DEPTH, openWorldHeightAt(x, z + e));
+  const hU = Math.max(OPEN_WORLD_WATER_LEVEL - WATER_WADE_DEPTH, openWorldHeightAt(x, z - e));
+  const nx = Math.max(-1.6, Math.min(1.6, hL - hR));
+  const ny = 2 * e;
+  const nz = Math.max(-1.6, Math.min(1.6, hU - hD));
+  const invLen = 1 / (Math.hypot(nx, ny, nz) || 1);
+
+  return {
+    height,
+    normalX: nx * invLen,
+    normalY: ny * invLen,
+    normalZ: nz * invLen,
+    onRoad: false,
+    onBridge: false,
+    onShoulder: false,
+    inWater,
+    waterLevel: OPEN_WORLD_WATER_LEVEL,
+    biome: openWorldBiomeBlendAt(x, z).primary,
+    isVista: !inWater && rawH > 29.0,
+  };
+}
+
+/** Deterministic slope, water, and spawn-clearing check for open-world trees/props. */
+export function isSafeForOpenScenery(x: number, z: number): boolean {
+  if (Math.hypot(x, z) < 16.0) return false;
+  const h = openWorldHeightAt(x, z);
+  if (h < OPEN_WORLD_WATER_LEVEL + 0.85) return false;
+  const e = 2.0;
+  const hx = Math.abs(openWorldHeightAt(x + e, z) - openWorldHeightAt(x - e, z)) / (2 * e);
+  const hz = Math.abs(openWorldHeightAt(x, z + e) - openWorldHeightAt(x, z - e)) / (2 * e);
+  if (Math.hypot(hx, hz) > 0.68) return false;
+  return true;
 }
